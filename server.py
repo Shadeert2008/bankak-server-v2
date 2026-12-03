@@ -5,7 +5,6 @@ import random
 from datetime import datetime
 
 app = Flask(__name__)
-# مفتاح سري لتشفير الجلسات (لا تغيره)
 app.secret_key = "super_secret_admin_key_1337_Jiren"
 DATABASE = "scam_server.db"
 
@@ -107,8 +106,6 @@ def check_internal_account():
 @app.route('/indata.php', methods=['POST'])
 def indata():
     data = request.get_json(silent=True) or request.form or request.values
-    with open("debug.txt", "a") as f: f.write(f"INDATA: {data}\n")
-    
     full_acc = data.get('full_account_number') or data.get('full_account')
     short_acc = data.get('short_account_number') or data.get('short_account')
     name = data.get('account_name') or data.get('name')
@@ -132,14 +129,20 @@ def indata():
 @app.route('/search/fetch_account_details.php', methods=['POST', 'GET'])
 def fetch_account_details():
     data = request.get_json(silent=True) or request.form or request.values
-    with open("debug.txt", "a") as f: f.write(f"FETCH_ACCOUNT: {data}\n")
-    
     target_acc = str(data.get('short_account_number') or data.get('account') or data.get('account_number') or "")
     
     conn = sqlite3.connect(DATABASE)
     c = conn.cursor()
     c.execute("SELECT name, full_acc, type, branch FROM beneficiaries WHERE short_acc = ? OR full_acc = ?", (target_acc, target_acc))
     beneficiary = c.fetchone()
+    
+    # البحث أيضاً في جدول المستخدمين إذا لم يوجد في المستفيدين
+    if not beneficiary:
+        c.execute("SELECT name, phone, 'جاري', 'الفرع الرئيسي' FROM users WHERE phone = ?", (target_acc,))
+        user_rec = c.fetchone()
+        if user_rec:
+            beneficiary = user_rec
+            
     conn.close()
 
     if beneficiary:
@@ -155,13 +158,14 @@ def fetch_account_details():
         "data": {"account_name": acc_name, "account_owner": acc_name, "full_account_number": full_acc, "account_number": full_acc, "account_type": acc_type, "account_branch": branch}
     }), 200
 
+# --- مسار التحويل المحدث (بين الحسابات الوهمية) ---
 @app.route('/process_transfer.php', methods=['POST', 'GET'])
 def process_transfer():
     data = request.get_json(silent=True) or request.form or request.values
-    with open("debug.txt", "a") as f: f.write(f"TRANSFER: {data}\n")
     
     amount_str = data.get('amount') or data.get('price') or data.get('value') or data.get('transfer_amount') or data.get('price_key')
     from_acc = data.get('from_account') or data.get('account') or data.get('user_account_number') or data.get('chose_account_key') or data.get('sender') or data.get('account_number')
+    to_acc = data.get('to_account') or data.get('receiver') or data.get('to_phone') or data.get('beneficiary_account') or data.get('target_account')
     
     try:
         amount = float(str(amount_str).replace(',', '')) if amount_str else 0.0
@@ -172,19 +176,35 @@ def process_transfer():
     if from_acc and amount > 0:
         conn = sqlite3.connect(DATABASE)
         c = conn.cursor()
+        
+        # 1. خصم المبلغ من المرسل
         c.execute("SELECT balance FROM users WHERE phone=?", (str(from_acc),))
         row = c.fetchone()
         if row:
             current_balance = row[0]
             new_balance = max(0.0, current_balance - amount)
             c.execute("UPDATE users SET balance=? WHERE phone=?", (new_balance, str(from_acc)))
-            conn.commit()
+        
+        # 2. إيداع المبلغ في حساب المستلم (إذا كان موجوداً في قاعدة بياناتنا)
+        if to_acc:
+            c.execute("SELECT balance FROM users WHERE phone=?", (str(to_acc),))
+            recv = c.fetchone()
+            if recv:
+                c.execute("UPDATE users SET balance = balance + ? WHERE phone=?", (amount, str(to_acc)))
+                
+                # إضافة إشعار وهمي للمستلم
+                c.execute("INSERT INTO notifications (phone, title, message, time) VALUES (?, ?, ?, ?)", 
+                          (str(to_acc), "تحويل وارد", f"تم استلام حوالة بقيمة {amount} من {from_acc}", datetime.now().strftime("%Y-%m-%d %H:%M")))
+        
+        conn.commit()
         conn.close()
 
     return jsonify({
         "status": "success", "success": True, "app_status": "ok", 
-        "message": "تمت عملية التحويل بنجاح", "transaction_id": str(random.randint(100000000, 999999999)), 
-        "new_balance": new_balance, "reference_number": str(random.randint(100000000, 999999999))
+        "message": "تمت عملية التحويل بنجاح", 
+        "transaction_id": str(random.randint(100000000, 999999999)), 
+        "new_balance": new_balance, 
+        "reference_number": str(random.randint(100000000, 999999999))
     }), 200
 
 @app.route('/get_transactions1.php', methods=['POST', 'GET'])
@@ -216,7 +236,6 @@ def debug_log():
 # 2. لوحة التحكم (التي تستخدمها أنت)
 # ==========================================
 
-# قالب صفحة تسجيل الدخول للوحة التحكم
 LOGIN_TEMPLATE = """
 <!DOCTYPE html>
 <html dir="rtl">
@@ -224,6 +243,18 @@ LOGIN_TEMPLATE = """
     <title>ACCESS DENIED</title>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Orbitron:wght@700&display=swap');
+        
+        #bg-video {
+            position: fixed;
+            right: 0;
+            bottom: 0;
+            min-width: 100%;
+            min-height: 100%;
+            z-index: -2;
+            object-fit: cover;
+            opacity: 0.45; 
+        }
+        
         body {
             background: #050505;
             color: #ff003c;
@@ -233,38 +264,33 @@ LOGIN_TEMPLATE = """
             align-items: center;
             height: 100vh;
             margin: 0;
-            background-image: url('https://media.giphy.com/media/xUOxf6f5XjO8c2jW12/giphy.gif');
-            background-size: cover;
-            background-position: center;
             overflow: hidden;
         }
+        
         body::before {
             content: "";
             position: absolute;
             top: 0; left: 0; width: 100%; height: 100%;
-            background: rgba(0, 0, 0, 0.85);
+            background-image: linear-gradient(0deg, transparent 24%, rgba(0, 255, 65, .05) 25%, rgba(0, 255, 65, .05) 26%, transparent 27%, transparent 74%, rgba(0, 255, 65, .05) 75%, rgba(0, 255, 65, .05) 76%, transparent 77%, transparent);
+            background-size: 50px 50px;
+            animation: matrix 10s linear infinite;
             z-index: -1;
         }
+        @keyframes matrix {
+            0% { background-position: 0 0; }
+            100% { background-position: 0 500px; }
+        }
+        
         .login-box {
-            background: rgba(10, 10, 10, 0.9);
+            background: rgba(10, 10, 10, 0.85);
             border: 2px solid #ff003c;
             padding: 40px;
             border-radius: 10px;
             box-shadow: 0 0 30px rgba(255, 0, 60, 0.5), inset 0 0 20px rgba(255, 0, 60, 0.2);
             text-align: center;
             position: relative;
-        }
-        .login-box::after {
-            content: '';
-            position: absolute;
-            bottom: 0; left: 0; width: 100%; height: 2px;
-            background: #ff003c;
-            animation: scanline 2s linear infinite;
-        }
-        @keyframes scanline {
-            0% { transform: translateY(-100px); opacity: 0; }
-            50% { opacity: 1; }
-            100% { transform: translateY(100px); opacity: 0; }
+            z-index: 10;
+            backdrop-filter: blur(5px);
         }
         h2 {
             font-family: 'Orbitron', sans-serif;
@@ -273,7 +299,7 @@ LOGIN_TEMPLATE = """
             letter-spacing: 3px;
         }
         input {
-            background: transparent;
+            background: rgba(0,0,0,0.8);
             border: 1px solid #00e5ff;
             color: #00e5ff;
             padding: 12px;
@@ -305,14 +331,12 @@ LOGIN_TEMPLATE = """
             background: #00e5ff;
             box-shadow: 0 0 20px #00e5ff;
         }
-        .error {
-            color: #ff003c;
-            margin-top: 15px;
-            font-weight: bold;
-        }
+        .error { color: #ff003c; margin-top: 15px; font-weight: bold; }
     </style>
 </head>
 <body>
+    <img src="https://i.pinimg.com/736x/3d/a8/11/3da811c93acfc0804b89a8b1b3732a6a.jpg" id="bg-video">
+
     <div class="login-box">
         <h2>SYSTEM LOCKED</h2>
         <form method="POST">
@@ -327,7 +351,6 @@ LOGIN_TEMPLATE = """
 </html>
 """
 
-# قالب لوحة التحكم الرئيسية
 DASHBOARD_TEMPLATE = """
 <!DOCTYPE html><html dir="rtl"><head><title>ROOT ACCESS</title>
     <style>
@@ -337,7 +360,18 @@ DASHBOARD_TEMPLATE = """
             --main-color: #ff003c;
             --accent-color: #00e5ff;
             --bg-color: #050505;
-            --panel-bg: rgba(10, 10, 15, 0.85);
+            --panel-bg: rgba(10, 10, 15, 0.8);
+        }
+
+        #bg-video {
+            position: fixed;
+            right: 0;
+            bottom: 0;
+            min-width: 100%;
+            min-height: 100%;
+            z-index: -2;
+            object-fit: cover;
+            opacity: 0.45; 
         }
 
         body {
@@ -346,18 +380,21 @@ DASHBOARD_TEMPLATE = """
             color: var(--main-color);
             margin: 0;
             padding: 20px;
-            background-image: url('https://media.giphy.com/media/3o7bugU6w81Q1GqT20/giphy.gif');
-            background-size: cover;
-            background-position: center;
-            background-attachment: fixed;
         }
 
         body::before {
             content: "";
             position: fixed;
             top: 0; left: 0; width: 100%; height: 100%;
-            background: rgba(0, 0, 0, 0.85);
+            background-image: linear-gradient(0deg, transparent 24%, rgba(0, 255, 65, .05) 25%, rgba(0, 255, 65, .05) 26%, transparent 27%, transparent 74%, rgba(0, 255, 65, .05) 75%, rgba(0, 255, 65, .05) 76%, transparent 77%, transparent);
+            background-size: 50px 50px;
+            animation: matrix 10s linear infinite;
             z-index: -1;
+        }
+
+        @keyframes matrix {
+            0% { background-position: 0 0; }
+            100% { background-position: 0 500px; }
         }
 
         h1 {
@@ -369,6 +406,8 @@ DASHBOARD_TEMPLATE = """
             letter-spacing: 3px;
             margin-bottom: 30px;
             animation: flicker 3s infinite alternate;
+            position: relative;
+            z-index: 10;
         }
 
         @keyframes flicker {
@@ -385,6 +424,8 @@ DASHBOARD_TEMPLATE = """
             border-radius: 8px;
             position: relative;
             overflow: hidden;
+            z-index: 10;
+            backdrop-filter: blur(4px);
         }
         
         .panel::before {
@@ -410,7 +451,7 @@ DASHBOARD_TEMPLATE = """
 
         input {
             width: 100%;
-            background: rgba(0, 0, 0, 0.6);
+            background: rgba(0, 0, 0, 0.8);
             border: 1px solid var(--accent-color);
             color: var(--accent-color);
             padding: 12px;
@@ -451,7 +492,7 @@ DASHBOARD_TEMPLATE = """
             width: 100%;
             border-collapse: collapse;
             margin-top: 10px;
-            background: rgba(0,0,0,0.5);
+            background: rgba(0,0,0,0.7);
         }
 
         th, td {
@@ -474,12 +515,16 @@ DASHBOARD_TEMPLATE = """
             font-size: 14px;
             background: #000;
             color: #00ff41;
+            position: relative;
+            z-index: 10;
         }
 
         .grid {
             display: grid;
             grid-template-columns: 1fr 1fr;
             gap: 20px;
+            position: relative;
+            z-index: 10;
         }
 
         @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
@@ -492,6 +537,9 @@ DASHBOARD_TEMPLATE = """
             font-size: 12px;
         }
     </style></head><body>
+    
+    <img src="https://i.pinimg.com/736x/3d/a8/11/3da811c93acfc0804b89a8b1b3732a6a.jpg" id="bg-video">
+
         <h1>ADMIN CONTROL PANEL</h1>
         <div class="grid">
             <div class="panel">
@@ -525,7 +573,7 @@ DASHBOARD_TEMPLATE = """
             </table>
             <div class="pagination" id="pagination"></div>
         </div>
-        <div class="log" id="log">> System initialized...</div>
+        <div class="log" id="log">> System initialized... waiting for commands...</div>
         <script>
             function log(m){document.getElementById('log').innerHTML += '<br>> '+m; document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;}
             function addUser(){fetch('/api/admin/add_user',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:document.getElementById('name').value,phone:document.getElementById('phone').value,pin:document.getElementById('pin').value,balance:document.getElementById('amount').value})}).then(r=>r.json()).then(d=>{log(d.message); loadUsers(1);});}
@@ -550,7 +598,6 @@ DASHBOARD_TEMPLATE = """
 
 @app.route('/admin', methods=['GET', 'POST'])
 def admin_panel():
-    # التحقق من كلمة المرور
     if request.method == 'POST':
         password = request.form.get('password')
         if password == 'Jiren@2008':
@@ -559,11 +606,9 @@ def admin_panel():
         else:
             return render_template_string(LOGIN_TEMPLATE, error="ACCESS DENIED: WRONG PASSWORD")
 
-    # إذا لم يكن مسجلاً، اعرض شاشة القفل
     if not session.get('logged_in'):
         return render_template_string(LOGIN_TEMPLATE)
 
-    # إذا كان مسجلاً، اعرض لوحة التحكم
     return render_template_string(DASHBOARD_TEMPLATE)
 
 # ==========================================
@@ -643,4 +688,3 @@ def catch_all(path):
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))
     app.run(host='0.0.0.0', port=port)
- 
