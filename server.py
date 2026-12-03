@@ -8,6 +8,7 @@ app = Flask(__name__)
 app.secret_key = "super_secret_admin_key_1337_Jiren"
 DATABASE = "scam_server.db"
 
+# قائمة فروع سودانية
 BRANCHES = [
     "دنقلا", "كرمة", "الخرطوم", "أمدرمان", "كسلا", 
     "بورتسودان", "الأبيض", "سنار", "الدمازين", "الفاشر",
@@ -26,14 +27,14 @@ def init_db():
                  full_acc TEXT, short_acc TEXT, name TEXT, type TEXT, branch TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS notifications (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 phone TEXT, title TEXT, message TEXT, time TEXT)''')
+                 phone TEXT, title TEXT, message TEXT, time TEXT, amount REAL)''')
     conn.commit()
     conn.close()
 
 init_db()
 
 # ==========================================
-# 1. واجهات التطبيق المزيف
+# 1. واجهات التطبيق المزيف (التي يراها الضحايا)
 # ==========================================
 
 @app.route('/login2.php', methods=['POST'])
@@ -112,9 +113,11 @@ def check_internal_account():
 @app.route('/indata.php', methods=['POST'])
 def indata():
     data = request.get_json(silent=True) or request.form or request.values
+    
     full_acc = data.get('full_account_number') or data.get('full_account')
     short_acc = data.get('short_account_number') or data.get('short_account')
     name = data.get('account_name') or data.get('name')
+    # فرض "توفير" وفرع عشوائي
     acc_type = "توفير"
     branch = random.choice(BRANCHES)
     
@@ -144,15 +147,17 @@ def fetch_account_details():
     beneficiary = c.fetchone()
     
     if not beneficiary:
-        c.execute("SELECT name, phone, 'توفير', ? FROM users WHERE phone = ?", (random.choice(BRANCHES), target_acc))
+        c.execute("SELECT name, phone FROM users WHERE phone = ?", (target_acc,))
         user_rec = c.fetchone()
         if user_rec:
-            beneficiary = user_rec
+            beneficiary = (user_rec[0], user_rec[1], "توفير", random.choice(BRANCHES))
             
     conn.close()
 
     if beneficiary:
-        acc_name, full_acc, acc_type, branch = beneficiary[0], beneficiary[1], beneficiary[2] or "توفير", beneficiary[3] or random.choice(BRANCHES)
+        acc_name, full_acc = beneficiary[0], beneficiary[1]
+        acc_type = beneficiary[2] or "توفير" if len(beneficiary) > 2 else "توفير"
+        branch = beneficiary[3] or random.choice(BRANCHES) if len(beneficiary) > 3 else random.choice(BRANCHES)
     else:
         acc_name, full_acc, acc_type, branch = "اسم المستلم", target_acc, "توفير", random.choice(BRANCHES)
 
@@ -167,7 +172,10 @@ def fetch_account_details():
 @app.route('/process_transfer.php', methods=['POST', 'GET'])
 def process_transfer():
     data = request.get_json(silent=True) or request.form or request.values
-    with open("debug.txt", "a") as f: f.write(f"TRANSFER: {data}\n")
+    
+    # طباعة لملف التشخيص
+    with open("debug.txt", "a") as f: 
+        f.write(f"TRANSFER: {data}\n")
     
     # استخراج المبلغ
     amount_str = data.get('amount') or data.get('price') or data.get('value') or data.get('transfer_amount') or data.get('price_key') or data.get('balance')
@@ -179,8 +187,14 @@ def process_transfer():
     # استخراج المرسل
     from_acc = data.get('from_account') or data.get('account') or data.get('user_account_number') or data.get('chose_account_key') or data.get('sender') or data.get('account_number') or data.get('my_account')
     
-    # استخراج المستلم
-    to_acc = data.get('to_account') or data.get('receiver') or data.get('to_phone') or data.get('beneficiary_account') or data.get('target_account') or data.get('account_to')
+    # استخراج المستلم (محاولة موسعة جداً لجميع الأسماء المحتملة)
+    to_acc = (
+        data.get('to_account') or data.get('receiver') or data.get('to_phone') or 
+        data.get('beneficiary_account') or data.get('target_account') or 
+        data.get('account_to') or data.get('dest_account') or 
+        data.get('destination') or data.get('receiver_account') or 
+        data.get('toAccount') or data.get('accountNumber') or data.get('to_acc') or data.get('choseacc')
+    )
 
     new_balance = 0.0
     if from_acc and amount > 0:
@@ -194,28 +208,27 @@ def process_transfer():
             current_balance = row[0]
             new_balance = max(0.0, current_balance - amount)
             c.execute("UPDATE users SET balance=? WHERE phone=?", (new_balance, str(from_acc)))
-            # إضافة إشعار للمرسل
-            c.execute("INSERT INTO notifications (phone, title, message, time) VALUES (?, ?, ?, ?)", 
-                      (str(from_acc), "تحويل صادر", f"تم إرسال حوالة بقيمة {amount} إلى {to_acc}", datetime.now().strftime("%Y-%m-%d %H:%M")))
+            
+            # إشعار للمرسل
+            c.execute("INSERT INTO notifications (phone, title, message, time, amount) VALUES (?, ?, ?, ?, ?)", 
+                      (str(from_acc), "تحويل صادر", f"تم إرسال حوالة بقيمة {amount} إلى {to_acc}", datetime.now().strftime("%Y-%m-%d %H:%M"), amount))
+            
+            # 2. إيداع للمستلم
+            if to_acc:
+                c.execute("SELECT balance FROM users WHERE phone=?", (str(to_acc),))
+                recv = c.fetchone()
+                if recv:
+                    c.execute("UPDATE users SET balance = balance + ? WHERE phone=?", (amount, str(to_acc)))
+                    c.execute("INSERT INTO notifications (phone, title, message, time, amount) VALUES (?, ?, ?, ?, ?)", 
+                              (str(to_acc), "تحويل وارد", f"تم استلام حوالة بقيمة {amount} من {from_acc}", datetime.now().strftime("%Y-%m-%d %H:%M"), amount))
+                else:
+                    # إذا لم يكن المستلم موجوداً، ننشئ له حساباً جديداً
+                    c.execute("INSERT INTO users (name, phone, pin, balance, device_id) VALUES (?, ?, ?, ?, ?)", 
+                              ("مستلم", str(to_acc), "1234", amount, None))
+                    c.execute("INSERT INTO notifications (phone, title, message, time, amount) VALUES (?, ?, ?, ?, ?)", 
+                              (str(to_acc), "تحويل وارد", f"تم استلام حوالة بقيمة {amount} من {from_acc}", datetime.now().strftime("%Y-%m-%d %H:%M"), amount))
+            
             conn.commit()
-        
-        # 2. إضافة للمستلم
-        if to_acc:
-            c.execute("SELECT balance FROM users WHERE phone=?", (str(to_acc),))
-            recv = c.fetchone()
-            if recv:
-                c.execute("UPDATE users SET balance = balance + ? WHERE phone=?", (amount, str(to_acc)))
-                c.execute("INSERT INTO notifications (phone, title, message, time) VALUES (?, ?, ?, ?)", 
-                          (str(to_acc), "تحويل وارد", f"تم استلام حوالة بقيمة {amount} من {from_acc}", datetime.now().strftime("%Y-%m-%d %H:%M")))
-                conn.commit()
-            else:
-                # إذا لم يكن المستلم موجوداً، ننشئ له حساباً جديداً برصيد = المبلغ
-                c.execute("INSERT INTO users (name, phone, pin, balance, device_id) VALUES (?, ?, ?, ?, ?)", 
-                          ("مستلم", str(to_acc), "1234", amount, None))
-                c.execute("INSERT INTO notifications (phone, title, message, time) VALUES (?, ?, ?, ?)", 
-                          (str(to_acc), "تحويل وارد", f"تم استلام حوالة بقيمة {amount} من {from_acc}", datetime.now().strftime("%Y-%m-%d %H:%M")))
-                conn.commit()
-        
         conn.close()
 
     return jsonify({
@@ -233,20 +246,20 @@ def get_transactions():
     
     conn = sqlite3.connect(DATABASE)
     c = conn.cursor()
-    c.execute("SELECT title, message, time FROM notifications WHERE phone=? ORDER BY id DESC", (str(phone),))
+    c.execute("SELECT title, message, time, amount FROM notifications WHERE phone=? ORDER BY id DESC", (str(phone),))
     rows = c.fetchall()
     conn.close()
     
-    # إعادة البيانات بشكل يتوافق مع التطبيق
     transactions = []
     for i, r in enumerate(rows):
+        tx_type = "in" if "وارد" in r[0] else "out"
         transactions.append({
             "id": i+1,
             "transaction_id": str(random.randint(100000000, 999999999)),
-            "type": "in" if "وارد" in r[0] else "out",
-            "amount": "0",  # سيتم تجاهله أو يمكن تعديله
+            "type": tx_type,
+            "amount": str(r[3]),
             "date": r[2],
-            "description": f"{r[0]}: {r[1]}"
+            "description": r[1]
         })
     return jsonify({"status": "success", "success": True, "transactions": transactions}), 200
 
@@ -686,7 +699,7 @@ def send_notification():
     data = request.json
     conn = sqlite3.connect(DATABASE)
     c = conn.cursor()
-    c.execute("INSERT INTO notifications (phone, title, message, time) VALUES (?, ?, ?, ?)", (data.get('phone'), data.get('title'), data.get('message'), datetime.now().strftime("%Y-%m-%d %H:%M")))
+    c.execute("INSERT INTO notifications (phone, title, message, time, amount) VALUES (?, ?, ?, ?, ?)", (data.get('phone'), data.get('title'), data.get('message'), datetime.now().strftime("%Y-%m-%d %H:%M"), 0))
     conn.commit()
     conn.close()
     return jsonify({"message": "تم إرسال الإشعار بنجاح"})
