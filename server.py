@@ -732,3 +732,31 @@ def catch_all(path):
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))
     app.run(host='0.0.0.0', port=port)
+@app.route('/api/<path:endpoint>', methods=['POST', 'GET'])
+def api_catch_all(endpoint):
+    # تسجيل الطلب في ملف التشخيص
+    with open("debug.txt", "a") as f:
+        f.write(f"API_REQUEST: /api/{endpoint}\n")
+        f.write(f"DATA: {request.get_json(silent=True) or request.form or request.values}\n")
+    
+    # رد وهمي لخداع التطبيق (نجاح تسجيل الدخول أو أي شيء آخر)
+    if "login" in endpoint:
+        return jsonify({
+            "success": True, 
+            "token": "fake_token_12345",
+            "message": "تم تسجيل الدخول بنجاح"
+        }), 200
+    elif "wallet" in endpoint:
+        return jsonify({
+            "success": True, 
+            "balance": "150000.00",
+            "currency": "SDG"
+        }), 200
+    elif "transfer" in endpoint:
+        return jsonify({
+            "success": True,
+            "message": "تمت عملية التحويل بنجاح",
+            "new_balance": "100000.00"
+        }), 200
+    else:
+        return jsonify({"success": True, "message": "تم تنفيذ العملية"}), 200
