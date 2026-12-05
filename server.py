@@ -18,19 +18,17 @@ def init_db():
 
 init_db()
 
-# --- مسار تسجيل الدخول وجلب الرصيد (الرئيسية) ---
+# --- التقاط طلبات التطبيق على الصفحة الرئيسية ---
 @app.route('/', methods=['GET', 'POST'])
 def handle_root():
-    # تسجيل الطلبات في ملف التشخيص
     with open("debug.txt", "a") as f:
         f.write(f"METHOD: {request.method}\n")
-        f.write(f"HEADERS: {dict(request.headers)}\n")
         if request.is_json:
             f.write(f"DATA: {request.get_json()}\n")
         f.write("-------------------\n")
 
     if request.method == 'POST':
-        # عملية تسجيل الدخول
+        # تسجيل الدخول
         data = request.get_json(silent=True) or {}
         account_code = data.get('account_code')
         password = data.get('password')
@@ -38,12 +36,10 @@ def handle_root():
 
         conn = sqlite3.connect(DATABASE)
         c = conn.cursor()
-        # البحث عن المستخدم أو إنشائه
         c.execute("SELECT name, balance FROM users WHERE phone=?", (str(account_code),))
         user = c.fetchone()
         
         if not user:
-            # إنشاء حساب وهمي جديد تلقائياً
             c.execute("INSERT INTO users (name, phone, pin, balance, device_id) VALUES (?, ?, ?, ?, ?)",
                       ("Ali", str(account_code), str(password), 150000.0, str(device_id)))
             conn.commit()
@@ -57,12 +53,8 @@ def handle_root():
         }), 200
 
     elif request.method == 'GET':
-        # عملية جلب الرصيد
-        auth_header = request.headers.get('Authorization', '')
-        return jsonify({
-            "balance": 150000.0,
-            "currency": "SDG"
-        }), 200
+        # جلب الرصيد
+        return jsonify({"balance": 150000.0}), 200
 
 @app.route('/debug', methods=['GET'])
 def debug_log():
@@ -73,11 +65,6 @@ def debug_log():
     except FileNotFoundError:
         return "No data logged yet."
 
-# مسار افتراضي لأي طلب آخر
-@app.route('/<path:path>', methods=['GET', 'POST'])
-def catch_all(path):
-    return jsonify({"status": "success", "success": True}), 200
-
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))
-    app.run(host='0.0.0.0', port=port) 
+    app.run(host='0.0.0.0', port=port)
